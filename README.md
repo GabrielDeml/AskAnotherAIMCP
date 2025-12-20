@@ -1,15 +1,19 @@
-# Ask Another AI - Remote MCP Server
+# Ask Another AI - Secure Remote MCP Server
 
-A remote Model Context Protocol (MCP) server that uses OpenRouter to allow an AI to prompt other AI models. Supports text generation, vision models, and image generation.
+A secure, production-ready Model Context Protocol (MCP) server that uses OpenRouter to allow an AI to prompt other AI models. Supports text generation, vision models, and image generation.
 
-## Features
+## Security Features
 
-- **Remote HTTP Server**: Publicly accessible MCP server with SSE transport
-- **Ask Any AI Model**: Send prompts to hundreds of AI models including GPT-4, Claude, Gemini, Llama, and more
-- **Vision Support**: Pass images to vision-capable models for analysis
-- **Image Generation**: Generate images using DALL-E 3, Stable Diffusion, and other image models
-- **Model Discovery**: List and search available models with pricing information
-- **Optional Authentication**: Secure with Bearer token authentication
+- **Bearer Token Authentication**: Secure access with timing-safe token comparison
+- **Rate Limiting**: Configurable per-IP rate limits to prevent abuse
+- **Request Size Limits**: Protection against payload-based attacks
+- **Security Headers**: Full Helmet.js protection (HSTS, CSP, XSS, etc.)
+- **Input Validation**: Strict Zod schemas with length limits and format validation
+- **Request Timeouts**: Prevents resource exhaustion from long-running requests
+- **Connection Limits**: Maximum concurrent connection enforcement
+- **Request Logging**: Full audit trail with IP tracking
+- **Graceful Shutdown**: Clean connection handling on termination
+- **Error Sanitization**: Prevents information leakage in error responses
 
 ## Quick Start
 
@@ -23,12 +27,16 @@ npm run build
 ### 2. Set Environment Variables
 
 ```bash
+# Required
 export OPENROUTER_API_KEY="your-openrouter-api-key"
-export MCP_AUTH_TOKEN="your-secret-token"  # Optional: for authentication
-export PORT=3000                            # Optional: default is 3000
-```
 
-Get your OpenRouter API key from [OpenRouter](https://openrouter.ai/keys).
+# Required for production - generate a strong random token
+export MCP_AUTH_TOKEN="$(openssl rand -hex 32)"
+
+# Optional configuration
+export PORT=3000
+export ALLOWED_ORIGINS="https://your-app.com"
+```
 
 ### 3. Start the Server
 
@@ -36,7 +44,22 @@ Get your OpenRouter API key from [OpenRouter](https://openrouter.ai/keys).
 npm start
 ```
 
-The server will be available at `http://localhost:3000`.
+## Environment Variables
+
+| Variable | Required | Default | Description |
+|----------|----------|---------|-------------|
+| `OPENROUTER_API_KEY` | Yes | - | Your OpenRouter API key |
+| `MCP_AUTH_TOKEN` | **Yes*** | - | Bearer token for client authentication |
+| `PORT` | No | `3000` | Server port |
+| `HOST` | No | `0.0.0.0` | Server host |
+| `ALLOWED_ORIGINS` | No | `*` | CORS allowed origins (comma-separated) |
+| `RATE_LIMIT_WINDOW_MS` | No | `60000` | Rate limit window (ms) |
+| `RATE_LIMIT_MAX_REQUESTS` | No | `60` | Max requests per window |
+| `MAX_CONNECTIONS` | No | `100` | Maximum concurrent SSE connections |
+| `REQUEST_TIMEOUT_MS` | No | `120000` | Request timeout (ms) |
+| `MAX_REQUEST_SIZE` | No | `1mb` | Maximum request body size |
+
+*The server will run without `MCP_AUTH_TOKEN` but will display security warnings. **Always set this in production.**
 
 ## Deployment
 
@@ -44,10 +67,29 @@ The server will be available at `http://localhost:3000`.
 
 ```bash
 docker build -t ask-another-ai-mcp .
+
 docker run -p 3000:3000 \
   -e OPENROUTER_API_KEY="your-api-key" \
   -e MCP_AUTH_TOKEN="your-secret-token" \
+  -e ALLOWED_ORIGINS="https://your-app.com" \
   ask-another-ai-mcp
+```
+
+### Docker Compose
+
+```yaml
+version: '3.8'
+services:
+  mcp-server:
+    build: .
+    ports:
+      - "3000:3000"
+    environment:
+      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY}
+      - MCP_AUTH_TOKEN=${MCP_AUTH_TOKEN}
+      - ALLOWED_ORIGINS=https://your-app.com
+      - RATE_LIMIT_MAX_REQUESTS=30
+    restart: unless-stopped
 ```
 
 ### Railway / Render / Fly.io
@@ -55,16 +97,9 @@ docker run -p 3000:3000 \
 1. Connect your GitHub repository
 2. Set environment variables:
    - `OPENROUTER_API_KEY`: Your OpenRouter API key
-   - `MCP_AUTH_TOKEN`: (Optional) Secret token for authentication
-   - `PORT`: Will be set automatically by most platforms
-
-### Manual Deployment
-
-```bash
-npm install
-npm run build
-PORT=3000 OPENROUTER_API_KEY="..." npm start
-```
+   - `MCP_AUTH_TOKEN`: A strong random token (use `openssl rand -hex 32`)
+   - `ALLOWED_ORIGINS`: Your frontend domain(s)
+3. Deploy
 
 ## Connecting MCP Clients
 
@@ -87,123 +122,135 @@ Add to your `claude_desktop_config.json`:
 
 ### Programmatic Access
 
-Connect via SSE:
-
 ```javascript
-// Connect to SSE endpoint
 const eventSource = new EventSource('https://your-server.com/sse', {
   headers: {
     'Authorization': 'Bearer your-secret-token'
   }
 });
-
-// Send messages to /messages endpoint with sessionId
 ```
 
 ## API Endpoints
 
-| Endpoint | Method | Description |
-|----------|--------|-------------|
-| `/sse` | GET | SSE endpoint for MCP connection |
-| `/messages` | POST | Send MCP messages (requires `sessionId` query param) |
-| `/health` | GET | Health check endpoint |
+| Endpoint | Method | Auth | Description |
+|----------|--------|------|-------------|
+| `/health` | GET | No | Health check with connection stats |
+| `/sse` | GET | Yes | SSE endpoint for MCP connection |
+| `/messages` | POST | Yes | Send MCP messages |
 
 ## Available Tools
 
 ### ask_ai
 
-Send a prompt to another AI model and get a response.
+Send a prompt to another AI model.
 
-**Parameters:**
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `model` | string | Yes | Model ID (e.g., `openai/gpt-4`, `anthropic/claude-3-opus`) |
-| `prompt` | string | Yes | The prompt to send |
-| `system_prompt` | string | No | System prompt for AI behavior |
-| `max_tokens` | number | No | Max response tokens (default: 4096) |
-| `temperature` | number | No | Randomness 0-2 (default: 0.7) |
-| `images` | string[] | No | Image URLs or base64 for vision models |
-
-**Example:**
-```json
-{
-  "model": "openai/gpt-4",
-  "prompt": "Explain quantum computing in simple terms",
-  "system_prompt": "You are a helpful science teacher",
-  "temperature": 0.5
-}
-```
+| Parameter | Type | Required | Limits | Description |
+|-----------|------|----------|--------|-------------|
+| `model` | string | Yes | 1-100 chars | Model ID (e.g., `openai/gpt-4`) |
+| `prompt` | string | Yes | 1-100K chars | The prompt to send |
+| `system_prompt` | string | No | Max 50K chars | System prompt |
+| `max_tokens` | number | No | 1-128000 | Max response tokens |
+| `temperature` | number | No | 0-2 | Response randomness |
+| `images` | string[] | No | Max 10 items | Image URLs or base64 |
 
 ### generate_image
 
-Generate images using AI image generation models.
+Generate images using AI models.
 
-**Parameters:**
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `prompt` | string | Yes | Description of the image to generate |
-| `model` | string | No | Image model (default: `openai/dall-e-3`) |
-| `size` | string | No | Image dimensions (default: `1024x1024`) |
-| `quality` | string | No | `standard` or `hd` (default: `standard`) |
-| `n` | number | No | Number of images (default: 1) |
-
-**Example:**
-```json
-{
-  "prompt": "A futuristic city with flying cars at sunset, digital art",
-  "model": "openai/dall-e-3",
-  "size": "1792x1024",
-  "quality": "hd"
-}
-```
+| Parameter | Type | Required | Limits | Description |
+|-----------|------|----------|--------|-------------|
+| `prompt` | string | Yes | 1-4000 chars | Image description |
+| `model` | string | No | - | Model (default: `openai/dall-e-3`) |
+| `size` | enum | No | - | `256x256`, `512x512`, `1024x1024`, `1792x1024`, `1024x1792` |
+| `quality` | enum | No | - | `standard` or `hd` |
+| `n` | number | No | 1-4 | Number of images |
 
 ### list_models
 
-List available AI models from OpenRouter.
+List available AI models.
 
-**Parameters:**
-| Parameter | Type | Required | Description |
-|-----------|------|----------|-------------|
-| `filter` | string | No | Search string (e.g., `gpt`, `claude`, `image`) |
+| Parameter | Type | Required | Limits | Description |
+|-----------|------|----------|--------|-------------|
+| `filter` | string | No | Max 100 chars | Search filter |
 
-**Example:**
+## Security Best Practices
+
+### Token Generation
+
+Generate a strong authentication token:
+
+```bash
+# Linux/macOS
+openssl rand -hex 32
+
+# Or using Node.js
+node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+```
+
+### Production Checklist
+
+- [ ] Set `MCP_AUTH_TOKEN` to a strong random value
+- [ ] Set `NODE_ENV=production`
+- [ ] Configure `ALLOWED_ORIGINS` to your specific domains
+- [ ] Use HTTPS (via reverse proxy or platform)
+- [ ] Set appropriate rate limits for your use case
+- [ ] Monitor logs for suspicious activity
+- [ ] Rotate tokens periodically
+
+### CORS Configuration
+
+For production, restrict CORS to your specific domains:
+
+```bash
+export ALLOWED_ORIGINS="https://app.example.com,https://admin.example.com"
+```
+
+### Rate Limiting
+
+Adjust rate limits based on expected usage:
+
+```bash
+# Stricter limits for public APIs
+export RATE_LIMIT_MAX_REQUESTS=20
+export RATE_LIMIT_WINDOW_MS=60000
+
+# Higher limits for trusted clients
+export RATE_LIMIT_MAX_REQUESTS=100
+export RATE_LIMIT_WINDOW_MS=60000
+```
+
+## Monitoring
+
+### Health Check
+
+```bash
+curl https://your-server.com/health
+```
+
+Response:
 ```json
 {
-  "filter": "claude"
+  "status": "ok",
+  "server": "ask-another-ai-mcp",
+  "version": "1.0.0",
+  "connections": 5,
+  "uptime": 3600.123
 }
 ```
 
-## Popular Models
+### Logs
 
-### Text Models
-- `openai/gpt-4-turbo` - OpenAI's GPT-4 Turbo
-- `anthropic/claude-3-opus` - Anthropic's most capable model
-- `anthropic/claude-3-sonnet` - Balanced performance and speed
-- `google/gemini-pro` - Google's Gemini Pro
-- `meta-llama/llama-3.1-70b-instruct` - Meta's Llama 3.1 70B
+The server logs all requests with:
+- Timestamp
+- HTTP method and path
+- Response status code
+- Duration (ms)
+- Client IP address
 
-### Vision Models
-- `openai/gpt-4-vision-preview` - GPT-4 with vision
-- `anthropic/claude-3-opus` - Claude 3 with vision
-- `google/gemini-pro-vision` - Gemini with vision
-
-### Image Generation
-- `openai/dall-e-3` - DALL-E 3
-
-## Environment Variables
-
-| Variable | Required | Description |
-|----------|----------|-------------|
-| `OPENROUTER_API_KEY` | Yes | Your OpenRouter API key |
-| `MCP_AUTH_TOKEN` | No | Bearer token for client authentication |
-| `PORT` | No | Server port (default: 3000) |
-| `HOST` | No | Server host (default: 0.0.0.0) |
-
-## Security
-
-- Set `MCP_AUTH_TOKEN` to require Bearer token authentication
-- Use HTTPS in production (via reverse proxy or platform)
-- Rate limiting should be configured at the infrastructure level
+Example:
+```
+[2024-01-15T10:30:45.123Z] POST /messages - 200 - 1523ms - IP: 192.168.1.100
+```
 
 ## Development
 
@@ -211,7 +258,7 @@ List available AI models from OpenRouter.
 # Install dependencies
 npm install
 
-# Run in development mode with hot reload
+# Run in development mode
 npm run dev
 
 # Build for production
