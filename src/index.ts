@@ -1,18 +1,24 @@
 #!/usr/bin/env node
 
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
 import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
   Tool,
 } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
+import express, { Request, Response } from "express";
+import cors from "cors";
 
 // OpenRouter API configuration
 const OPENROUTER_API_URL = "https://openrouter.ai/api/v1";
 
-// Get API key from environment
+// Server configuration
+const PORT = parseInt(process.env.PORT || "3000", 10);
+const HOST = process.env.HOST || "0.0.0.0";
+
+// Get API key from environment (server's OpenRouter key)
 function getApiKey(): string {
   const apiKey = process.env.OPENROUTER_API_KEY;
   if (!apiKey) {
@@ -22,6 +28,21 @@ function getApiKey(): string {
     );
   }
   return apiKey;
+}
+
+// Optional: Validate MCP client authentication
+function validateAuth(req: Request): boolean {
+  const authToken = process.env.MCP_AUTH_TOKEN;
+  if (!authToken) {
+    // No auth required if token not set
+    return true;
+  }
+  const authHeader = req.headers.authorization;
+  if (!authHeader) {
+    return false;
+  }
+  const token = authHeader.replace(/^Bearer\s+/i, "");
+  return token === authToken;
 }
 
 // Schema definitions for tool inputs
@@ -59,7 +80,7 @@ const GenerateImageSchema = z.object({
     .string()
     .default("openai/dall-e-3")
     .describe(
-      "The image generation model to use (e.g., 'openai/dall-e-3', 'stability/sdxl')"
+      "The image generation model to use (e.g., 'openai/dall-e-3', 'stabilityai/stable-diffusion-xl')"
     ),
   prompt: z.string().describe("The prompt describing the image to generate"),
   size: z
@@ -205,7 +226,7 @@ async function askAI(params: z.infer<typeof AskAISchema>): Promise<string> {
       content.push({
         type: "image_url",
         image_url: {
-          url: image.startsWith("data:") ? image : image,
+          url: image,
         },
       });
     }
@@ -385,72 +406,149 @@ async function listModels(
   return header + formatted.join("\n\n");
 }
 
-// Create and configure the MCP server
-const server = new Server(
-  {
-    name: "ask-another-ai-mcp",
-    version: "1.0.0",
-  },
-  {
-    capabilities: {
-      tools: {},
+// Create MCP server instance
+function createServer(): Server {
+  const server = new Server(
+    {
+      name: "ask-another-ai-mcp",
+      version: "1.0.0",
     },
-  }
-);
-
-// Handle tool listing
-server.setRequestHandler(ListToolsRequestSchema, async () => {
-  return { tools };
-});
-
-// Handle tool execution
-server.setRequestHandler(CallToolRequestSchema, async (request) => {
-  const { name, arguments: args } = request.params;
-
-  try {
-    switch (name) {
-      case "ask_ai": {
-        const params = AskAISchema.parse(args);
-        const result = await askAI(params);
-        return {
-          content: [{ type: "text", text: result }],
-        };
-      }
-
-      case "generate_image": {
-        const params = GenerateImageSchema.parse(args);
-        const result = await generateImage(params);
-        return {
-          content: [{ type: "text", text: result }],
-        };
-      }
-
-      case "list_models": {
-        const params = ListModelsSchema.parse(args);
-        const result = await listModels(params);
-        return {
-          content: [{ type: "text", text: result }],
-        };
-      }
-
-      default:
-        throw new Error(`Unknown tool: ${name}`);
+    {
+      capabilities: {
+        tools: {},
+      },
     }
-  } catch (error) {
-    const errorMessage =
-      error instanceof Error ? error.message : String(error);
-    return {
-      content: [{ type: "text", text: `Error: ${errorMessage}` }],
-      isError: true,
-    };
-  }
-});
+  );
 
-// Start the server
+  // Handle tool listing
+  server.setRequestHandler(ListToolsRequestSchema, async () => {
+    return { tools };
+  });
+
+  // Handle tool execution
+  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    const { name, arguments: args } = request.params;
+
+    try {
+      switch (name) {
+        case "ask_ai": {
+          const params = AskAISchema.parse(args);
+          const result = await askAI(params);
+          return {
+            content: [{ type: "text", text: result }],
+          };
+        }
+
+        case "generate_image": {
+          const params = GenerateImageSchema.parse(args);
+          const result = await generateImage(params);
+          return {
+            content: [{ type: "text", text: result }],
+          };
+        }
+
+        case "list_models": {
+          const params = ListModelsSchema.parse(args);
+          const result = await listModels(params);
+          return {
+            content: [{ type: "text", text: result }],
+          };
+        }
+
+        default:
+          throw new Error(`Unknown tool: ${name}`);
+      }
+    } catch (error) {
+      const errorMessage =
+        error instanceof Error ? error.message : String(error);
+      return {
+        content: [{ type: "text", text: `Error: ${errorMessage}` }],
+        isError: true,
+      };
+    }
+  });
+
+  return server;
+}
+
+// Start the HTTP server
 async function main() {
-  const transport = new StdioServerTransport();
-  await server.connect(transport);
-  console.error("Ask Another AI MCP server running on stdio");
+  const app = express();
+
+  // Enable CORS for all origins (public access)
+  app.use(cors());
+  app.use(express.json());
+
+  // Store active transports by session ID
+  const transports = new Map<string, SSEServerTransport>();
+
+  // Health check endpoint
+  app.get("/health", (_req: Request, res: Response) => {
+    res.json({ status: "ok", server: "ask-another-ai-mcp", version: "1.0.0" });
+  });
+
+  // SSE endpoint for MCP clients
+  app.get("/sse", async (req: Request, res: Response) => {
+    // Validate authentication
+    if (!validateAuth(req)) {
+      res.status(401).json({ error: "Unauthorized" });
+      return;
+    }
+
+    console.log("New SSE connection established");
+
+    // Create transport and server for this connection
+    const transport = new SSEServerTransport("/messages", res);
+    const server = createServer();
+
+    // Generate a session ID
+    const sessionId = crypto.randomUUID();
+    transports.set(sessionId, transport);
+
+    // Clean up on disconnect
+    res.on("close", () => {
+      console.log(`SSE connection closed: ${sessionId}`);
+      transports.delete(sessionId);
+    });
+
+    await server.connect(transport);
+  });
+
+  // Message endpoint for MCP requests
+  app.post("/messages", async (req: Request, res: Response) => {
+    // Validate authentication
+    if (!validateAuth(req)) {
+      res.status(401).json({ error: "Unauthorized" });
+      return;
+    }
+
+    const sessionId = req.query.sessionId as string;
+    if (!sessionId) {
+      res.status(400).json({ error: "Missing sessionId query parameter" });
+      return;
+    }
+
+    const transport = transports.get(sessionId);
+    if (!transport) {
+      res.status(404).json({ error: "Session not found" });
+      return;
+    }
+
+    await transport.handlePostMessage(req, res);
+  });
+
+  // Start listening
+  app.listen(PORT, HOST, () => {
+    console.log(`Ask Another AI MCP server running at http://${HOST}:${PORT}`);
+    console.log(`SSE endpoint: http://${HOST}:${PORT}/sse`);
+    console.log(`Messages endpoint: http://${HOST}:${PORT}/messages`);
+    console.log(`Health check: http://${HOST}:${PORT}/health`);
+    if (process.env.MCP_AUTH_TOKEN) {
+      console.log("Authentication: enabled (Bearer token required)");
+    } else {
+      console.log("Authentication: disabled (set MCP_AUTH_TOKEN to enable)");
+    }
+  });
 }
 
 main().catch((error) => {
